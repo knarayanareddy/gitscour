@@ -5,7 +5,7 @@ A committed row that the fresh harvest does not contain is one of:
   * **renamed / transferred** -- GitHub answers `/repos/{old}` with a redirect to
     the repo's canonical endpoint, and the response body carries the *current*
     `full_name`;
-  * **deleted, private, or taken down** (404 / 451 or a non-public response);
+  * **deleted, private, or unavailable** (404 / 451, a non-public response, or a structured GitHub Terms-of-Service block);
   * **dropped below the star threshold** (star purges happen);
   * **live but unindexed** by search (recently transferred, spam-filtered).
 
@@ -68,10 +68,21 @@ def resolve(token: str, key: str, min_stars: int, limiter: Limiter):
                 break
         except urllib.error.HTTPError as exc:
             retry_after = exc.headers.get("Retry-After") if exc.headers else None
+            error_body = exc.read()
             if exc.code in (403, 429) and (retry_after or exc.code == 429 or
-                                          b"rate limit" in exc.read().lower()):
+                                          b"rate limit" in error_body.lower()):
                 limiter.pause(float(retry_after) if retry_after else 60)
                 continue
+            if exc.code == 403:
+                # GitHub blocks repositories under its Terms of Service with a
+                # structured 403 response. Treat those as unavailable, while
+                # preserving unrelated forbidden responses as unresolved errors.
+                try:
+                    payload = json.loads(error_body.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    payload = {}
+                if (payload.get("block") or {}).get("reason") == "tos":
+                    return {"key": key, "verdict": "blocked", "http": exc.code}
             if exc.code == 404:
                 return {"key": key, "verdict": "deleted"}
             if exc.code == 451:

@@ -25,7 +25,7 @@ GitScour eliminates traditional backend database costs by combining static pre-i
 
 2. **Web Explorer & In-Browser SQL Studio (`web/`):**
    * **Explorer Mode:** Client-side filtering across domains, subsystems, star thresholds, languages, license tiers, and topics. Inspectors fetch only their Tier-2 detail shard; large domains are split into smaller files by repository ID.
-   * **Search latency:** ranked tokenized search over the pack-time index measures **0.1–3.8 ms median per query** — `web/smoke-test.mjs` reports the medians on every build and hard-fails any ranked query above **50 ms** (a ceiling set far above measured so CI variance never flakes), so the claim is gate-asserted, not aspirational.
+   * **Search latency:** the 2026-12-23 catalog smoke run measured **0.11–1.12 ms medians** across its three representative ranked queries (`sql vector`, `simd`, `raft`); `web/smoke-test.mjs` reports current medians and hard-fails any ranked query above **50 ms**. See the [catalog snapshot](docs/CATALOG_SNAPSHOT.md) for current repository counts and GitHub sweep coverage.
    * **Topic cloud & Ecosystems tab:** per-domain topic cloud from `facets.topics_by_domain`, plus a co-occurrence graph (`topic-map.json`: term frequency >= 25, pair count >= 10, top-10 edges per topic) built at pack time by `pipeline/topicmap.py` — click a node to filter the catalog.
    * **SQL Studio Mode:** WebAssembly SQL execution console allowing arbitrary queries
      (`SELECT`, `WHERE`, `ORDER BY`, `LIMIT`) with one-click CSV export; mutation

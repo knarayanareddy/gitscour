@@ -40,6 +40,22 @@ class RefreshTest(unittest.TestCase):
         with patch('urllib.request.urlopen', return_value=io.BytesIO(json.dumps(body).encode())):
             self.assertEqual(resolve('test-token', 'test/repo', 500, Limiter(0))['verdict'], 'blocked')
 
+    def test_tos_block_is_a_reconciled_blocked_row(self):
+        body = {'message': 'Repository access blocked', 'block': {'reason': 'tos'}}
+        failure = urllib.error.HTTPError(
+            'https://api.github.com/', 403, 'Forbidden', {},
+            io.BytesIO(json.dumps(body).encode()))
+        with patch('urllib.request.urlopen', side_effect=failure):
+            self.assertEqual(resolve('test-token', 'test/repo', 500, Limiter(0))['verdict'], 'blocked')
+
+    def test_other_forbidden_response_cannot_be_a_drop(self):
+        body = {'message': 'Resource not accessible by integration'}
+        failure = urllib.error.HTTPError(
+            'https://api.github.com/', 403, 'Forbidden', {},
+            io.BytesIO(json.dumps(body).encode()))
+        with patch('urllib.request.urlopen', side_effect=failure):
+            self.assertEqual(resolve('test-token', 'test/repo', 500, Limiter(0))['verdict'], 'error')
+
     def test_auth_error_cannot_be_a_drop(self):
         failure = urllib.error.HTTPError('https://api.github.com/', 401, 'Unauthorized', {}, None)
         with patch('urllib.request.urlopen', side_effect=failure):

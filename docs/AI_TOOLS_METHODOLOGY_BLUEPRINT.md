@@ -12,7 +12,7 @@ The two-tier sharded architecture (`catalog-packed.json` + lazy-loaded domain sh
 ### 1.2 Core Metrics & Constraints
 - **Hosting Cost**: **$0.00 / month forever** (100% static assets on GitHub Pages or Cloudflare Pages).
 - **Target Scale**: **10,000 to 50,000+ AI software repositories, models, runtimes, agents, and developer tools**.
-- **Search Latency**: **Sub-5ms** tokenized search in-browser across 50,000 records (target; the shipped GitScour engine of the same shape measures 0.1–3.8 ms medians and is hard-asserted at a 50 ms ceiling by `web/smoke-test.mjs` — the gate behind this claim).
+- **Search Latency**: The shipped GitScour Explorer currently searches a **128,124-row** catalog; the 2026-12-23 smoke run measured **0.11–1.12 ms medians** across three representative ranked queries and enforces a **50 ms per-query ceiling**. The AI ToolScour target remains sub-5ms at 50,000 records.
 - **Initial Network Transfer**: **< 1.8 MB gzipped** for the complete AI directory index.
 - **3D Spatial Performance**: **60 FPS** with Level-of-Detail (LOD) culling, spatial neighborhood traversal, and smooth fly-to camera physics.
 - **Zero-LLM constraint (standing)**: every shipped feature must work with **zero LLM calls** — deterministic and rule-based, enforced repo-wide by `pipeline/check_zero_llm.py` in CI. The constraint applies to any future phase built from this blueprint; if that phase proceeds, its "agent" personas structure authoring only, never runtime behavior.
@@ -251,4 +251,4 @@ To replicate this exact build for AI tools, provide this markdown specification 
 
 ---
 
-*Specification verified against GitScour production benchmarks (123,153 repositories verified live against the GitHub API, 1MB-7.8MB gzip index, sub-5ms search).*
+*Production benchmark refreshed 2026-12-23: 128,124 repositories in the checked-in catalog; the complete GitHub sweep returned 128,057 distinct names across 186/186 windows with no failures or truncations. The catalog smoke test measured 0.11–1.12 ms medians across three representative ranked queries, under its 50 ms per-query ceiling. See [the generated catalog snapshot](CATALOG_SNAPSHOT.md) for current totals and sweep coverage.*
