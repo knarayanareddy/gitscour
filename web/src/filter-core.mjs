@@ -4,7 +4,7 @@
 //
 // Row shape: anything with the fields App's unpack produces (id, name, owner,
 // stars, forks, language, domain, subsystem, artifact, license, licenseTier,
-// primitives, hook, topics, compatibility, activity, searchCorpus).
+// primitives, hook, topics, compatibility, activity, createdAt, searchCorpus).
 
 import { rankQuery } from './search-core.mjs';
 
@@ -12,13 +12,35 @@ import { rankQuery } from './search-core.mjs';
 export const LONG_TAIL_LANGUAGE = '__long_tail__';
 export const LONG_TAIL_MIN_COUNT = 50;
 
+export function repoSearchCorpus(repo) {
+  return [repo.name, repo.owner, repo.hook || repo.description || '', repo.language,
+    repo.domain, repo.subsystem, ...(repo.primitives || []), repo.license || '',
+    ...(repo.compatibility || []), ...(repo.topics || [])].filter(Boolean).join(' ').toLowerCase();
+}
+
+/** Creation epoch (seconds) from packed metadata or an ISO date in older fallback rows. */
+export function repoCreatedAt(repo) {
+  if (Number.isFinite(repo?.createdAt) && repo.createdAt > 0) return repo.createdAt;
+  const parsed = typeof repo?.created_at === 'string' ? Date.parse(repo.created_at) : NaN;
+  return Number.isFinite(parsed) ? parsed / 1000 : null;
+}
+
+/** Make the readable fallback identical to the packed row shape where possible. */
+export function normalizeFallbackRows(rows) {
+  return rows.map((repo) => {
+    const normalized = { ...repo, topics: repo.topics || [], compatibility: repo.compatibility || [],
+      primitives: repo.primitives || [], createdAt: repoCreatedAt(repo) };
+    return { ...normalized, searchCorpus: repoSearchCorpus(normalized) };
+  });
+}
+
 /**
  * Packed payload -> light row projection (the worker's copy). Field-for-field
  * compatible with App.jsx's full unpack for everything `filterOrdinals` reads,
  * including the memoized lowercase search corpus (W3 §2.3/§2.2 parity).
  */
 export function unpackLight(packed) {
-  const { domains, subsystems, languages, artifacts, rows, activity, license_tiers, signal } = packed;
+  const { domains, subsystems, languages, artifacts, rows, activity, license_tiers, signal, created } = packed;
   return rows.map((r, i) => {
     const domName = domains[r[6]] || 'Other / General';
     const subsystem = subsystems[r[7]] || 'General Components';
@@ -42,6 +64,7 @@ export function unpackLight(packed) {
       topics: Array.isArray(r[13]) ? r[13] : [],
       compatibility: Array.isArray(r[14]) ? r[14] : [],
       activity: act && act[0] ? { status: act[0], pushedAt: act[1] } : null,
+      createdAt: Array.isArray(created) && Number.isFinite(created[i]) ? created[i] : null,
       searchCorpus: [
         r[1], r[2], r[11] || '', language, domName, subsystem,
         ...(r[10] || []), r[9] || '',
@@ -86,8 +109,8 @@ function starsArray(rows) {
 
 /**
  * Ordered row ordinals for a filter+query request. Deterministic:
- * rank order for non-empty queries (index present), stars-desc otherwise,
- * recently-pushed first when sortBy==='recent' and no query is active.
+ * rank order for non-empty queries (index present) unless an explicit alternate
+ * sort is selected; otherwise stars-desc, or pushed/created date and signal.
  */
 export function filterOrdinals(rows, index, opts, majorsSet) {
   const {
@@ -116,7 +139,7 @@ export function filterOrdinals(rows, index, opts, majorsSet) {
       } else if (repo.language !== language) return false;
     }
     if (primitive !== 'all' && !(repo.primitives || []).includes(primitive)) return false;
-    // W4 §3.5: topic facet (Tier-2 topics; empty until the CI backfill fills them)
+    // W4 §3.5: topic facet (only when GitHub supplied topics)
     if (topic !== 'all' && !(repo.topics || []).includes(topic)) return false;
     if (licenseTier !== 'all' && repo.licenseTier !== licenseTier) return false;
     // W4 §3.4: minimum pack-time Signal (0 = off)
@@ -130,6 +153,23 @@ export function filterOrdinals(rows, index, opts, majorsSet) {
     return s !== 'idle' && s !== 'archived';
   };
 
+  const sortMatches = (out) => {
+    if (sortBy === 'recent') {
+      out.sort((a, b) => {
+        const ta = (rows[a].activity && rows[a].activity.pushedAt) || 0;
+        const tb = (rows[b].activity && rows[b].activity.pushedAt) || 0;
+        return tb - ta || rows[b].stars - rows[a].stars;
+      });
+    } else if (sortBy === 'newest') {
+      out.sort((a, b) => (repoCreatedAt(rows[b]) || 0) - (repoCreatedAt(rows[a]) || 0)
+        || rows[b].stars - rows[a].stars);
+    } else if (sortBy === 'signal') {
+      out.sort((a, b) => (rows[b].signal || 0) - (rows[a].signal || 0)
+        || rows[b].stars - rows[a].stars);
+    }
+    return out;
+  };
+
   const trimmed = (q || '').trim();
   if (trimmed && index) {
     const ranked = rankQuery(index, trimmed, starsArray(rows));
@@ -138,7 +178,7 @@ export function filterOrdinals(rows, index, opts, majorsSet) {
       const repo = rows[ord];
       if (repo && facetOk(repo) && activityOk(repo)) out.push(ord);
     }
-    return out;
+    return sortMatches(out);
   }
 
   const queryTokens = trimmed ? trimmed.toLowerCase().split(/\s+/).filter(Boolean) : [];
@@ -147,7 +187,7 @@ export function filterOrdinals(rows, index, opts, majorsSet) {
     const repo = rows[i];
     if (!facetOk(repo) || !activityOk(repo)) continue;
     if (queryTokens.length) {
-      const corpus = repo.searchCorpus || repo.corpus || '';
+      const corpus = repo.searchCorpus || repo.corpus || repoSearchCorpus(repo);
       let all = true;
       for (const token of queryTokens) {
         if (!corpus.includes(token)) { all = false; break; }
@@ -156,16 +196,5 @@ export function filterOrdinals(rows, index, opts, majorsSet) {
     }
     out.push(i);
   }
-  if (!queryTokens.length && sortBy === 'recent') {
-    out.sort((a, b) => {
-      const ta = (rows[a].activity && rows[a].activity.pushedAt) || 0;
-      const tb = (rows[b].activity && rows[b].activity.pushedAt) || 0;
-      return tb - ta || rows[b].stars - rows[a].stars;
-    });
-  } else if (!queryTokens.length && sortBy === 'signal') {
-    // W4 §3.4: composite signal desc, stars break ties (deterministic)
-    out.sort((a, b) => (rows[b].signal || 0) - (rows[a].signal || 0)
-      || rows[b].stars - rows[a].stars);
-  }
-  return out;
+  return sortMatches(out);
 }

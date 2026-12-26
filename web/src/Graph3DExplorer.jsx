@@ -14,6 +14,20 @@ import { deriveCompatibility, tier1Corpus } from './compatibility.js';
 export const GRAPH_SAMPLE_LIMIT = 1600;
 export const GRAPH_LINK_LIMIT = 450;
 
+// Desaturated Obsidian domain palette — hue separation without neon glow.
+const DOMAIN_CONFIG = {
+  "Databases & Storage": { hex: "#7ea3c4", glow: "rgba(126, 163, 196, 0.28)", name: "Databases" },
+  "AI & Machine Learning": { hex: "#d3a273", glow: "rgba(211, 162, 115, 0.28)", name: "AI / ML" },
+  "Cloud & Infrastructure": { hex: "#6fb3ab", glow: "rgba(111, 179, 171, 0.28)", name: "Cloud & Infra" },
+  "Security & Cryptography": { hex: "#cd8371", glow: "rgba(205, 131, 113, 0.28)", name: "Security" },
+  "Developer Tooling & Compilers": { hex: "#85bb94", glow: "rgba(133, 187, 148, 0.28)", name: "Dev Tools" },
+  "Web Platforms & Frameworks": { hex: "#c9b877", glow: "rgba(201, 184, 119, 0.28)", name: "Web Platforms" },
+  "Operating Systems & Low-Level": { hex: "#aeb6bf", glow: "rgba(174, 182, 191, 0.26)", name: "Systems / OS" },
+  "Education & Curated Learning": { hex: "#a9bc7d", glow: "rgba(169, 188, 125, 0.28)", name: "Education" },
+  "Networking & Distributed Systems": { hex: "#86bcc4", glow: "rgba(134, 188, 196, 0.28)", name: "Networking" },
+  "Other / General": { hex: "#767b85", glow: "rgba(118, 123, 133, 0.24)", name: "General" }
+};
+
 export default function Graph3DExplorer({ repos, onSelectRepo, selectedDomain, onStatsChange, edgeList }) {
   const canvasRef = useRef(null);
   const containerRef = useRef(null);
@@ -69,21 +83,6 @@ export default function Graph3DExplorer({ repos, onSelectRepo, selectedDomain, o
   useEffect(() => { autoRotateRef.current = autoRotate; }, [autoRotate]);
   useEffect(() => { zoomRef.current = zoom; }, [zoom]);
   useEffect(() => { panRef.current = pan; }, [pan]);
-
-  // Desaturated Obsidian domain palette — hue separation without neon glow.
-  // No purple/violet/pink: the canvas stays achromatic apart from these hues.
-  const DOMAIN_CONFIG = {
-    "Databases & Storage": { hex: "#7ea3c4", glow: "rgba(126, 163, 196, 0.28)", name: "Databases" },
-    "AI & Machine Learning": { hex: "#d3a273", glow: "rgba(211, 162, 115, 0.28)", name: "AI / ML" },
-    "Cloud & Infrastructure": { hex: "#6fb3ab", glow: "rgba(111, 179, 171, 0.28)", name: "Cloud & Infra" },
-    "Security & Cryptography": { hex: "#cd8371", glow: "rgba(205, 131, 113, 0.28)", name: "Security" },
-    "Developer Tooling & Compilers": { hex: "#85bb94", glow: "rgba(133, 187, 148, 0.28)", name: "Dev Tools" },
-    "Web Platforms & Frameworks": { hex: "#c9b877", glow: "rgba(201, 184, 119, 0.28)", name: "Web Platforms" },
-    "Operating Systems & Low-Level": { hex: "#aeb6bf", glow: "rgba(174, 182, 191, 0.26)", name: "Systems / OS" },
-    "Education & Curated Learning": { hex: "#a9bc7d", glow: "rgba(169, 188, 125, 0.28)", name: "Education" },
-    "Networking & Distributed Systems": { hex: "#86bcc4", glow: "rgba(134, 188, 196, 0.28)", name: "Networking" },
-    "Other / General": { hex: "#767b85", glow: "rgba(118, 123, 133, 0.24)", name: "General" }
-  };
 
   // Cosmic Background Starfield
   const backgroundStars = useMemo(() => {
@@ -560,7 +559,7 @@ export default function Graph3DExplorer({ repos, onSelectRepo, selectedDomain, o
       cancelAnimationFrame(animationFrameId.current);
       window.removeEventListener('resize', handleResize);
     };
-  }, [nodes, links, hoveredNode, selectedNode, connectedNeighborhood, graphSearch, enableBloom, enableParticles, isolateFocusMode]);
+  }, [nodes, links, hoveredNode, selectedNode, activeFocusNode, connectedNeighborhood, backgroundStars, graphSearch, enableBloom, enableParticles, isolateFocusMode]);
 
   // Mouse & Touch Controls
   const handleMouseDown = (e) => {

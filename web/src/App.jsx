@@ -11,9 +11,34 @@ import Graph3DExplorer from './Graph3DExplorer.jsx';
 // W4 §3.1: asset URL only — the WASM binary is fetched on first engine init.
 import sqlWasmUrl from 'sql.js/dist/sql-wasm.wasm?url';
 import { isReadOnlySql, resultsToCsv, SQL_COLUMNS, repoToSqlValues, RESULT_PREVIEW_LIMIT } from './sql-utils.mjs';
-import { filterOrdinals, majorLanguages, LONG_TAIL_LANGUAGE } from './filter-core.mjs';
+import { filterOrdinals, majorLanguages, normalizeFallbackRows, repoCreatedAt, repoSearchCorpus, LONG_TAIL_LANGUAGE } from './filter-core.mjs';
 import InspirationGenerator from './InspirationGenerator.jsx';
 import { detailShard, slugify } from './catalog-shards.mjs';
+
+const formatRepoDate = (value) => {
+  if (value == null || value === '' || (typeof value === 'number' && (!Number.isFinite(value) || value <= 0))) return null;
+  const date = typeof value === 'number' ? new Date(value * 1000) : new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toLocaleDateString();
+};
+
+const freshnessDate = (repo, sort) => sort === 'newest' ? repoCreatedAt(repo)
+  : sort === 'recent' ? repo.activity?.pushedAt : null;
+
+const copyText = async (text) => {
+  if (navigator.clipboard?.writeText) {
+    try { await navigator.clipboard.writeText(text); return true; } catch { /* fallback below */ }
+  }
+  const field = document.createElement('textarea');
+  field.value = text;
+  field.style.position = 'fixed';
+  field.style.opacity = '0';
+  document.body.appendChild(field);
+  field.select();
+  let copied = false;
+  try { copied = document.execCommand('copy'); } catch { /* clipboard unavailable */ }
+  field.remove();
+  return copied;
+};
 
 export default function App() {
   const [repos, setRepos] = useState([]);
@@ -41,7 +66,10 @@ export default function App() {
       topic: params.get('topic') || 'all',
       license: params.get('license') || 'all',
       seed: params.get('seed') || '',
-      minStars: Number(params.get('minStars')) || 500,
+      minStars: Number.isFinite(Number(params.get('minStars'))) ? Math.max(500, Number(params.get('minStars'))) : 500,
+      minSignal: Number.isFinite(Number(params.get('minSignal'))) ? Math.max(0, Math.min(90, Number(params.get('minSignal')))) : 0,
+      sort: ['stars', 'recent', 'newest', 'signal'].includes(params.get('sort')) ? params.get('sort') : 'stars',
+      hideDormant: ['1', 'true'].includes(params.get('hideDormant')),
       inspect: params.get('inspect') || null
     };
   };
@@ -64,10 +92,10 @@ export default function App() {
   // W4 §3.4: pack-time composite Signal floor (0 = off). Declared here because
   // the Min Signal slider reads it — it was previously referenced but never
   // declared, which threw ReferenceError and blanked the whole app.
-  const [minSignal, setMinSignal] = useState(0);
+  const [minSignal, setMinSignal] = useState(initialUrl.minSignal);
   // W3 §2.6: activity intelligence — dormant filter + recently-pushed sort
-  const [hideDormant, setHideDormant] = useState(false);
-  const [sortBy, setSortBy] = useState('stars'); // 'stars' | 'recent' | 'signal'
+  const [hideDormant, setHideDormant] = useState(initialUrl.hideDormant);
+  const [sortBy, setSortBy] = useState(initialUrl.sort); // 'stars' | 'recent' | 'newest' | 'signal'
   // W4 §3.5: Ecosystems canvas pan offset (pointer/touch, §B pattern)
   const [ecoPan, setEcoPan] = useState({ x: 0, y: 0 });
   // W3 §2.1: pack-time inverted index for ranked search (fetched alongside the
@@ -138,7 +166,7 @@ export default function App() {
     const sql = (sqlQuery || '').trim();
     if (!sql) return;
     if (!isReadOnlySql(sql)) {
-      setSqlError('SQL Studio is read-only — statements must start with SELECT or WITH.');
+      setSqlError('SQL Studio is read-only — statements must be SELECT or WITH … SELECT.');
       setSqlResults(null);
       return;
     }
@@ -178,6 +206,8 @@ export default function App() {
 
   // Quick Inspiration Discovery Pills
   const DISCOVERY_PILLS = [
+    { label: "Newest repositories", sort: "newest" },
+    { label: "Recently pushed", sort: "recent" },
     { label: "Local AI & LLMs", domain: "AI & Machine Learning", q: "llm" },
     { label: "Columnar OLAP", domain: "Databases & Storage", q: "olap" },
     { label: "Zero-Copy Systems", primitive: "Zero-Copy" },
@@ -198,8 +228,10 @@ export default function App() {
     setSelectedLicenseTier('all');
     setSearchQuery(pill.q || '');
     setDebouncedQuery(pill.q || '');
+    setMinStars(pill.minStars || 500);
+    setMinSignal(pill.minSignal || 0);
     setHideDormant(false);
-    setSortBy('stars');
+    setSortBy(pill.sort || 'stars');
     setVisibleCount(36);
   };
 
@@ -232,8 +264,7 @@ export default function App() {
         else setChangelogUnavailable(true);
       })
       .catch(() => setChangelogUnavailable(true));
-    // W4 §3.5: topic co-occurrence map for the Ecosystems tab (empty map
-    // locally — Tier-2 topics land with the next backfill).
+    // W4 §3.5: optional topic co-occurrence map for the Ecosystems tab.
     fetch('./topic-map.json')
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => { if (data && Array.isArray(data.topics)) setTopicMap(data); })
@@ -273,6 +304,7 @@ export default function App() {
             shard: detailShard(domName, r[0], data.shard_parts),
             // W3 §2.6: [status, pushed_epoch] aligned with rows (null = no data)
             activity: act && act[0] ? { status: act[0], pushedAt: act[1] } : null,
+            createdAt: Array.isArray(data.created) && Number.isFinite(data.created[rowIdx]) ? data.created[rowIdx] : null,
             // W3 §2.7: interned tier parallel to rows (permissive|copyleft|...)
             licenseTier: Array.isArray(data.license_tiers) ? data.license_tiers[rowIdx] : null,
             // W4 §3.4: composite Signal aligned with rows (0 when absent on
@@ -280,12 +312,11 @@ export default function App() {
             signal: Array.isArray(data.signal) ? (data.signal[rowIdx] || 0) : 0,
             // W3 §2.3: memoized search corpus — built ONCE per unpack instead of
             // per keystroke; §2.2: includes primitives/license/compatibility/topics.
-            searchCorpus: [
-              r[1], r[2], r[11] || '', languages[r[5]] || '', domName,
-              subsystems[r[7]] || '', ...(r[10] || []), r[9] || '',
-              ...(Array.isArray(r[14]) ? r[14] : []),
-              ...(Array.isArray(r[13]) ? r[13] : []),
-            ].join(' ').toLowerCase()
+            searchCorpus: repoSearchCorpus({
+              name: r[1], owner: r[2], hook: r[11], language: languages[r[5]], domain: domName,
+              subsystem: subsystems[r[7]], primitives: r[10], license: r[9],
+              compatibility: Array.isArray(r[14]) ? r[14] : [], topics: Array.isArray(r[13]) ? r[13] : [],
+            })
           };
         });
 
@@ -302,7 +333,10 @@ export default function App() {
           })
           .then((data) => {
             if (!Array.isArray(data) || !data.length) throw new Error('Catalog index is empty');
-            setRepos(data);
+            // The worker only receives the packed payload; it must not accept
+            // filters against an uninitialized catalog on the readable path.
+            setWorkerFailed(true);
+            setRepos(normalizeFallbackRows(data));
           })
           .catch(() => setCatalogLoadError(true))
           .finally(() => setLoading(false));
@@ -349,6 +383,13 @@ export default function App() {
   }, [repos, handleOpenRepoModal]);
 
   // Compute merged active repo with lazy-loaded Tier 2 details
+  useEffect(() => {
+    if (!activeRepoModal) return undefined;
+    const close = (event) => { if (event.key === 'Escape') setActiveRepoModal(null); };
+    window.addEventListener('keydown', close);
+    return () => window.removeEventListener('keydown', close);
+  }, [activeRepoModal]);
+
   const activeRepoDetails = useMemo(() => {
     if (!activeRepoModal) return null;
     const shardSlug = activeRepoModal.shard || slugify(activeRepoModal.domain);
@@ -389,23 +430,28 @@ export default function App() {
     if (selectedTopic !== 'all') params.set('topic', selectedTopic);
     if (selectedLicenseTier !== 'all') params.set('license', selectedLicenseTier);
     if (minStars > 500) params.set('minStars', minStars);
+    if (minSignal > 0) params.set('minSignal', minSignal);
+    if (hideDormant) params.set('hideDormant', '1');
+    if (sortBy !== 'stars') params.set('sort', sortBy);
     if (inspireSeed) params.set('seed', inspireSeed); // W4 §3.8 — same seed => same stack
     if (activeRepoModal) params.set('inspect', `${activeRepoModal.owner}/${activeRepoModal.name}`);
 
     const newUrl = `${window.location.pathname}${params.toString() ? '?' + params.toString() : ''}`;
     window.history.replaceState({}, '', newUrl);
-  }, [activeTab, searchQuery, selectedDomain, selectedSubsystem, selectedArtifact, selectedLanguage, selectedPrimitive, selectedTopic, selectedLicenseTier, minStars, activeRepoModal, inspireSeed, loading, catalogLoadError]);
+  }, [activeTab, searchQuery, selectedDomain, selectedSubsystem, selectedArtifact, selectedLanguage, selectedPrimitive, selectedTopic, selectedLicenseTier, minStars, minSignal, hideDormant, sortBy, activeRepoModal, inspireSeed, loading, catalogLoadError]);
 
-  const copyShareableLink = () => {
-    navigator.clipboard.writeText(window.location.href);
-    setUrlShareCopied(true);
-    setTimeout(() => setUrlShareCopied(false), 2000);
+  const copyShareableLink = async () => {
+    if (await copyText(window.location.href)) {
+      setUrlShareCopied(true);
+      setTimeout(() => setUrlShareCopied(false), 2000);
+    }
   };
 
-  const copyToClipboard = (text, key) => {
-    navigator.clipboard.writeText(text);
-    setCopiedText(key);
-    setTimeout(() => setCopiedText(null), 2000);
+  const copyToClipboard = async (text, key) => {
+    if (await copyText(text)) {
+      setCopiedText(key);
+      setTimeout(() => setCopiedText(null), 2000);
+    }
   };
 
   const domains = useMemo(() => {
@@ -426,7 +472,7 @@ export default function App() {
     return ['all', ...Array.from(set).sort()];
   }, [repos]);
 
-  // W4 §3.7: the 282 long-tail languages (<50 rows) group into one facet entry;
+  // W4 §3.7: languages with fewer than 50 rows group into one facet entry;
   // rows keep their true language (filter logic lives in filter-core.mjs).
   const languageStats = useMemo(() => majorLanguages(repos), [repos]);
   const languages = useMemo(() => {
@@ -553,6 +599,7 @@ export default function App() {
   const visibleRepos = useMemo(() => {
     return filteredRepos.slice(0, visibleCount);
   }, [filteredRepos, visibleCount]);
+  const hasCreationDates = useMemo(() => repos.some((repo) => repoCreatedAt(repo) !== null), [repos]);
 
   // W4 §3.2: modal momentum badge + sparkline source (null until the repo
   // appears as a mover — no fabricated history).
@@ -703,6 +750,7 @@ export default function App() {
             {/* Share Link Button */}
             <button
               onClick={copyShareableLink}
+              aria-label={urlShareCopied ? 'Link copied' : 'Share view'}
               className="flex items-center gap-1.5 px-2.5 py-1.5 text-zinc-300 hover:text-white rounded-lg bg-white/[0.05] hover:bg-white/[0.09] text-xs font-medium border border-white/[0.09] transition-colors ml-1"
               title="Share Current URL Query & View"
             >
@@ -835,7 +883,7 @@ export default function App() {
                       <thead className="sticky top-0 bg-obs-raised">
                         <tr>
                           {sqlResults.columns.map((c) => (
-                            <th key={c} className="text-left px-3 py-2 text-[10px] uppercase tracking-wider text-zinc-400 font-semibold border-b border-white/[0.07]">
+                            <th key={c} scope="col" className="text-left px-3 py-2 text-[10px] uppercase tracking-wider text-zinc-400 font-semibold border-b border-white/[0.07]">
                               {c}
                             </th>
                           ))}
@@ -866,6 +914,7 @@ export default function App() {
                 <p>The engine loads lazily on your first Run — Explorer users never download it.</p>
                 <p>Examples: <code className="text-zinc-300">SELECT name, stars FROM repos WHERE language = 'Rust' ORDER BY stars DESC LIMIT 20;</code></p>
                 <p><code className="text-zinc-300">SELECT domain, COUNT(*) AS n FROM repos GROUP BY domain ORDER BY n DESC;</code></p>
+                <p><code className="text-zinc-300">SELECT name, created_at FROM repos ORDER BY created_at DESC LIMIT 20;</code></p>
               </div>
             )}
           </div>
@@ -1139,12 +1188,10 @@ export default function App() {
             ) : (
               <div className="bg-obs-inset border border-dashed border-white/[0.12] rounded-xl p-8 text-center space-y-2">
                 <Network className="w-6 h-6 text-zinc-500 mx-auto" />
-                <p className="text-sm text-zinc-300">No topic data in this build yet.</p>
+                <p className="text-sm text-zinc-300">No topic relationships are available in this snapshot.</p>
                 <p className="text-xs text-zinc-500 max-w-xl mx-auto">
-                  Tier-2 topics are written by the next backfill run (the reclassify
-                  pipeline is already proven by the 202-fixture golden set). This map
-                  populates automatically from <code>topic-map.json</code> the moment
-                  real topics land — nothing is invented here.
+                  The map shows GitHub topics that meet the co-occurrence thresholds.
+                  It stays empty when the current catalog has no qualifying relationships.
                 </p>
               </div>
             )}
@@ -1204,6 +1251,7 @@ export default function App() {
                 <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-zinc-400" />
                 <input
                   type="text"
+                  aria-label="Search repositories"
                   placeholder="Search repositories: try 'sql vector', 'local llm', 'simd', or 'caching'..."
                   value={searchQuery}
                   onChange={(e) => {
@@ -1234,10 +1282,11 @@ export default function App() {
               {/* Multi-Facet Grid */}
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
                 <div>
-                  <label className="block text-[10px] font-semibold uppercase tracking-wider text-zinc-400 mb-1">
+                  <label htmlFor="catalog-domain" className="block text-[10px] font-semibold uppercase tracking-wider text-zinc-400 mb-1">
                     Domain / Genre
                   </label>
                   <select
+                    id="catalog-domain"
                     value={selectedDomain}
                     onChange={(e) => {
                       setSelectedDomain(e.target.value);
@@ -1255,10 +1304,11 @@ export default function App() {
                 </div>
 
                 <div>
-                  <label className="block text-[10px] font-semibold uppercase tracking-wider text-zinc-400 mb-1">
+                  <label htmlFor="catalog-subsystem" className="block text-[10px] font-semibold uppercase tracking-wider text-zinc-400 mb-1">
                     Subsystem / Layer
                   </label>
                   <select
+                    id="catalog-subsystem"
                     value={selectedSubsystem}
                     onChange={(e) => {
                       setSelectedSubsystem(e.target.value);
@@ -1275,10 +1325,11 @@ export default function App() {
                 </div>
 
                 <div>
-                  <label className="block text-[10px] font-semibold uppercase tracking-wider text-zinc-400 mb-1">
+                  <label htmlFor="catalog-primitive" className="block text-[10px] font-semibold uppercase tracking-wider text-zinc-400 mb-1">
                     Architectural Primitive
                   </label>
                   <select
+                    id="catalog-primitive"
                     value={selectedPrimitive}
                     onChange={(e) => {
                       setSelectedPrimitive(e.target.value);
@@ -1294,12 +1345,13 @@ export default function App() {
                   </select>
                 </div>
 
-                {/* W4 §3.5: topic facet (Tier-2 topics; empty until backfill) */}
+                {/* W4 §3.5: topic facet from GitHub repository topics */}
                 <div>
-                  <label className="block text-[10px] font-semibold uppercase tracking-wider text-zinc-400 mb-1">
+                  <label htmlFor="catalog-topic" className="block text-[10px] font-semibold uppercase tracking-wider text-zinc-400 mb-1">
                     Topic
                   </label>
                   <select
+                    id="catalog-topic"
                     value={selectedTopic}
                     onChange={(e) => {
                       setSelectedTopic(e.target.value);
@@ -1317,10 +1369,11 @@ export default function App() {
                 </div>
 
                 <div>
-                  <label className="block text-[10px] font-semibold uppercase tracking-wider text-zinc-400 mb-1">
+                  <label htmlFor="catalog-language" className="block text-[10px] font-semibold uppercase tracking-wider text-zinc-400 mb-1">
                     Language
                   </label>
                   <select
+                    id="catalog-language"
                     value={selectedLanguage}
                     onChange={(e) => {
                       setSelectedLanguage(e.target.value);
@@ -1342,10 +1395,11 @@ export default function App() {
                 </div>
 
                 <div>
-                  <label className="block text-[10px] font-semibold uppercase tracking-wider text-zinc-400 mb-1">
+                  <label htmlFor="catalog-artifact" className="block text-[10px] font-semibold uppercase tracking-wider text-zinc-400 mb-1">
                     Artifact Distinction
                   </label>
                   <select
+                    id="catalog-artifact"
                     value={selectedArtifact}
                     onChange={(e) => {
                       setSelectedArtifact(e.target.value);
@@ -1363,10 +1417,11 @@ export default function App() {
 
                 {/* W3 §2.7: license tier filter (permissive-only = Permissive) */}
                 <div>
-                  <label className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 block mb-1">
+                  <label htmlFor="catalog-license" className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 block mb-1">
                     License Tier
                   </label>
                   <select
+                    id="catalog-license"
                     value={selectedLicenseTier}
                     onChange={(e) => {
                       setSelectedLicenseTier(e.target.value);
@@ -1384,7 +1439,7 @@ export default function App() {
 
                 <div>
                   <div className="flex justify-between items-center mb-1">
-                    <label className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                    <label htmlFor="catalog-min-stars" className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
                       Min Stars
                     </label>
                     <span className="text-[10px] text-signal-star font-mono font-medium">
@@ -1392,6 +1447,7 @@ export default function App() {
                     </span>
                   </div>
                   <input
+                    id="catalog-min-stars"
                     type="range"
                     min="500"
                     max="100000"
@@ -1407,11 +1463,12 @@ export default function App() {
 
                 {/* W4 §3.4: minimum Signal (composite quality/activity score) */}
                 <div>
-                  <label className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 flex justify-between">
+                  <label htmlFor="catalog-min-signal" className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 flex justify-between">
                     <span>Min Signal</span>
                     <span className="font-mono text-zinc-500">{minSignal === 0 ? 'off' : `≥ ${minSignal}`}</span>
                   </label>
                   <input
+                    id="catalog-min-signal"
                     type="range"
                     min="0"
                     max="90"
@@ -1427,10 +1484,11 @@ export default function App() {
 
                 <div className="grid grid-cols-2 gap-3">
                   <div>
-                    <label className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 block mb-1">
+                    <label htmlFor="catalog-sort" className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 block mb-1">
                       Sort
                     </label>
                     <select
+                      id="catalog-sort"
                       value={sortBy}
                       onChange={(e) => {
                         setSortBy(e.target.value);
@@ -1440,6 +1498,7 @@ export default function App() {
                     >
                       <option value="stars">Most stars</option>
                       <option value="recent">Recently pushed</option>
+                      <option value="newest">Newest repositories</option>
                       <option value="signal">Highest signal</option>
                     </select>
                   </div>
@@ -1530,9 +1589,7 @@ export default function App() {
                   if (!list.length) {
                     return (
                       <p className="text-[11px] text-zinc-500 bg-obs-inset border border-white/[0.06] rounded-lg px-3 py-2">
-                        Topic cloud is empty in this build — Tier-2 topics arrive
-                        with the next backfill run (the pipeline is proven by the
-                        202-fixture golden set).
+                        No GitHub topics were recorded for this selection in the current snapshot.
                       </p>
                     );
                   }
@@ -1573,7 +1630,9 @@ export default function App() {
                 Matching <strong className="num text-white">{filteredRepos.length.toLocaleString()}</strong> repositories (showing top <span className="num">{Math.min(visibleRepos.length, filteredRepos.length)}</span>)
               </span>
               <span className="text-zinc-500 hidden sm:inline">
-                {repos.length.toLocaleString()} indexed &bull; Ranked token search
+                {repos.length.toLocaleString()} indexed &bull; {searchQuery.trim() && sortBy === 'stars'
+                  ? 'Ranked by relevance; choose another sort to override'
+                  : sortBy === 'newest' ? (hasCreationDates ? 'Newest by GitHub creation date' : 'Creation dates unavailable in this snapshot') : 'Ranked token search'}
               </span>
             </div>
 
@@ -1684,6 +1743,12 @@ export default function App() {
                           ))}
                         </div>
                       )}
+                      {freshnessDate(repo, sortBy) && (
+                        <time dateTime={new Date(freshnessDate(repo, sortBy) * 1000).toISOString()}
+                          className="block text-[10px] text-zinc-500">
+                          {sortBy === 'newest' ? 'Created' : 'Pushed'} {formatRepoDate(freshnessDate(repo, sortBy))}
+                        </time>
+                      )}
                     </div>
                   </div>
 
@@ -1745,7 +1810,7 @@ export default function App() {
       {/* Deep Repository Architecture & Inspiration Modal */}
       {activeRepoDetails && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-obs-surface border border-white/[0.07] rounded-2xl max-w-3xl w-full max-h-[90vh] flex flex-col shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+          <div role="dialog" aria-modal="true" aria-labelledby="repo-inspector-title" className="bg-obs-surface border border-white/[0.07] rounded-2xl max-w-3xl w-full max-h-[90vh] flex flex-col shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150">
             {/* Modal Top Header */}
             <div className="p-6 border-b border-white/[0.07] bg-obs-raised flex items-start justify-between">
               <div>
@@ -1772,7 +1837,7 @@ export default function App() {
                     </span>
                   )}
                 </div>
-                <h2 className="text-2xl font-bold text-white flex items-center gap-2">
+                <h2 id="repo-inspector-title" className="text-2xl font-bold text-white flex items-center gap-2">
                   <span>{activeRepoDetails.owner} / {activeRepoDetails.name}</span>
                   {/* W4 §3.2: momentum badge (only for rows with real history) */}
                   {modalMomentum && (
@@ -1831,6 +1896,7 @@ export default function App() {
               </div>
               <button
                 onClick={() => setActiveRepoModal(null)}
+                aria-label="Close repository inspector"
                 className="text-zinc-400 hover:text-white p-1 rounded-lg hover:bg-white/[0.06] transition-colors"
               >
                 <X className="w-5 h-5" />
@@ -2108,12 +2174,9 @@ export default function App() {
             {/* Modal Footer */}
             <div className="p-4 border-t border-white/[0.07] bg-obs-raised flex items-center justify-between">
               <span className="text-[11px] text-zinc-400">
-                {activeRepoDetails.pushed_at && !Number.isNaN(Date.parse(activeRepoDetails.pushed_at))
-                  ? `Pushed: ${new Date(activeRepoDetails.pushed_at).toLocaleDateString()}`
-                  : 'Pushed: Unknown'}
-                {activeRepoDetails.created_at && !Number.isNaN(Date.parse(activeRepoDetails.created_at))
-                  ? ` • Created: ${new Date(activeRepoDetails.created_at).toLocaleDateString()}`
-                  : ''}
+                {`Pushed: ${formatRepoDate(activeRepoDetails.pushed_at || activeRepoDetails.activity?.pushedAt) || 'Unknown'}`}
+                {formatRepoDate(activeRepoDetails.created_at || repoCreatedAt(activeRepoDetails))
+                  ? ` • Created: ${formatRepoDate(activeRepoDetails.created_at || repoCreatedAt(activeRepoDetails))}` : ''}
               </span>
               <a
                 href={activeRepoDetails.url}

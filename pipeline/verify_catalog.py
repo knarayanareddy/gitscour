@@ -69,6 +69,12 @@ def main() -> int:
 
     if len(rows) < args.require_min_repos:
         errors.append(f"catalog only has {len(rows)} rows (required >= {args.require_min_repos})")
+    if "created" in packed:
+        created = packed["created"]
+        if not isinstance(created, list) or len(created) != len(rows):
+            errors.append("creation dates must be aligned with the packed rows")
+        elif any(value is not None and (type(value) is not int or value <= 0) for value in created):
+            errors.append("creation dates must be positive Unix seconds or null")
 
     ids = set()
     dupes = 0

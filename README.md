@@ -24,15 +24,16 @@ GitScour eliminates traditional backend database costs by combining static pre-i
    * Labels curated lists and learning resources separately so Explorer users can filter by artifact type.
 
 2. **Web Explorer & In-Browser SQL Studio (`web/`):**
-   * **Explorer Mode:** Client-side filtering across domains, subsystems, star thresholds, languages, license tiers, and topics. Inspectors fetch only their Tier-2 detail shard; large domains are split into smaller files by repository ID.
-   * **Search latency:** the 2026-12-23 catalog smoke run measured **0.11–1.12 ms medians** across its three representative ranked queries (`sql vector`, `simd`, `raft`); `web/smoke-test.mjs` reports current medians and hard-fails any ranked query above **50 ms**. See the [catalog snapshot](docs/CATALOG_SNAPSHOT.md) for current repository counts and GitHub sweep coverage.
+   * **Explorer Mode:** Client-side filtering across domains, subsystems, star thresholds, languages, license tiers, and topics. Inspectors fetch only their Tier-2 detail shard; large domains are split into smaller files by repository ID. The **Newest repositories** quick filter sorts by GitHub creation date; **Recently pushed** sorts by latest push. **Rising** shows additions and star changes since the previous snapshot (additions can include older projects newly found by search). Sort, activity and minimum signal are preserved in shareable URLs; the readable fallback keeps search and filters available if the packed index cannot load.
+   * **Search latency:** a 2026-12-26 catalog smoke run measured **0.08–0.95 ms medians** across its three representative ranked queries (`sql vector`, `simd`, `raft`); `web/smoke-test.mjs` reports current medians and hard-fails any ranked query above **50 ms**. See the [catalog snapshot](docs/CATALOG_SNAPSHOT.md) for current repository counts and GitHub sweep coverage.
    * **Topic cloud & Ecosystems tab:** per-domain topic cloud from `facets.topics_by_domain`, plus a co-occurrence graph (`topic-map.json`: term frequency >= 25, pair count >= 10, top-10 edges per topic) built at pack time by `pipeline/topicmap.py` — click a node to filter the catalog.
    * **SQL Studio Mode:** WebAssembly SQL execution console allowing arbitrary queries
      (`SELECT`, `WHERE`, `ORDER BY`, `LIMIT`) with one-click CSV export; mutation
      statements (`INSERT`, `UPDATE`, `DROP`, ...) are rejected — the console is
-     read-only over Tier-1. The guard validates **every** `;`-separated statement, not
+     read-only over Tier-1. Creation and push timestamps are queryable as `created_at` and `pushed_at`. The guard validates **every** `;`-separated statement, not
      just the leading one: `db.exec` runs the whole script, so a prefix-only check let
-     `SELECT 1; DROP TABLE repos` through.
+     `SELECT 1; DROP TABLE repos` through. A `WITH` statement must end in a top-level
+     `SELECT`; SQLite also accepts `WITH … DELETE/UPDATE/INSERT`, which are rejected.
    * **History & Rising:** per-rebuild star snapshots (`history/<date>-stars.json`, byte-identical same-day re-runs) diffed into `changelog.json` — added/removed rows and |delta| movers feed the *Rising* tab, the Explorer shelf, and the inspector's momentum sparkline. One snapshot only = honest seeded-baseline note, never invented deltas.
    * **Inspire (blueprints):** eight curated blueprints in `web/src/blueprints.json` (seeds verified against the packed catalog) completed by the deterministic `blueprint-engine.mjs`; stack generation is reproducible from the URL `?seed=` parameter (mulberry32 — no `Math.random`). Pool synergy is the **mean over pair scores** from `synergy-core.mjs`, so 2-slot and 6-slot stacks are comparable, with a protocol matrix derived from `COMPATIBILITY_RULES` (Postgres-compatible <-> pg drivers, OpenAI-compatible <-> OpenAI clients, ...).
 
@@ -151,7 +152,8 @@ export GITHUB_TOKEN="your_pat_token"
 # 1. Partition the star continuum into windows of <=1000 repos and harvest each
 #    one concurrently, checkpointing so an interrupted run resumes where it left off.
 python3 pipeline/harvest_enumerate.py --min-stars 500 \
-  --output harvest/raw_repos.jsonl --manifest harvest/windows_done.jsonl
+  --output harvest/raw_repos.jsonl --manifest harvest/windows_done.jsonl \
+  --plan-file harvest/plan.json --backend rest
 
 # 2. Check missing names directly, then pack refreshed metadata and taxonomy.
 python3 pipeline/reconcile_stale_rows.py --harvest harvest/raw_repos.jsonl --out harvest/reconcile.json
@@ -171,7 +173,7 @@ python3 pipeline/catalog_summary.py --harvest-stats harvest/stats.json
 drops deleted / taken-down / sub-threshold repos, and collapses renames so one
 project is never listed twice under its old and new `owner/name`. It fails closed if the API cannot resolve an unmatched row. Always use a new checkpoint
 directory for a new refresh; reuse the manifest only to resume an interrupted sweep.
-Search results can change while pages are being fetched, so coverage is not a point-in-time census.
+Search results can change while pages are being fetched, so coverage is not a point-in-time census. The harvester starts at six concurrent windows and 1.5 requests/second (GraphQL), then automatically slows after GitHub secondary-limit responses; it checkpoints completed windows and can cache today's plan with `--plan-file` so an interrupted sweep can resume without re-planning. Use `--backend rest` to switch to GitHub REST Search when GraphQL is rate-limited (default 0.45 requests/second; the workflow defaults to REST). Both APIs share the same plan, checkpoint and record shape, so a sweep can be resumed across backends.
 
 ### 5. Run the test suite
 ```bash
