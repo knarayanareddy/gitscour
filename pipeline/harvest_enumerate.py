@@ -17,8 +17,9 @@ sampling it:
    ``search.repositoryCount`` until every window holds at most 1,000 repos
    (the searchable cap).  A window whose star range is atomic but still holds
    more than 1,000 repos is split further on its fork-count range.
-2. Harvest phase - paginate each window with cursor pagination (100 nodes per
-   page, <= 10 pages), running windows concurrently with a shared throttle.
+2. Harvest phase - paginate each window (100 results per page, <= 10 pages),
+   running windows concurrently with a shared throttle. GraphQL uses cursors;
+   REST Search has a separate quota and supports resuming the same checkpoints.
    GitHub also enforces token- and workload-dependent secondary rate limits.
 3. Everything is appended to a resumable JSONL checkpoint, so an interrupted
    run continues where it left off instead of re-fetching: the manifest keys
@@ -41,10 +42,12 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 API = "https://api.github.com/graphql"
+REST_SEARCH = "https://api.github.com/search/repositories"
 MAX_RESULTS_PER_QUERY = 1000   # hard GitHub search cap (10 pages x 100 nodes)
 PAGE_SIZE = 100
 
@@ -96,6 +99,11 @@ class Limiter:
     def pause(self, seconds: float):
         with self.lock:
             self.next_at = max(self.next_at, time.monotonic() + seconds)
+            # Secondary limits are rolling: waiting once is not enough when the
+            # configured pace is too high. Gradually reduce sustained throughput,
+            # capped at 0.5 requests/sec so a long sweep still completes.
+            if self.interval:
+                self.interval = min(2.0, self.interval * 1.25)
 
     def wait(self):
         while True:
@@ -172,6 +180,57 @@ class GitHub:
         raise RuntimeError(last_error or "unknown graphql failure")
 
 
+class GitHubREST:
+    """REST Search alternative; it has a separate quota from GraphQL search."""
+
+    def __init__(self, token: str, limiter: Limiter, attempts: int = 8):
+        self.token = token
+        self.limiter = limiter
+        self.attempts = attempts
+
+    def run(self, query: str, variables: dict) -> dict:
+        if query != COUNT_QUERY:
+            raise ValueError("REST pages are harvested with GitHubREST.request")
+        data = self.request(variables["q"], page=1, per_page=1)
+        return {"search": {"repositoryCount": int(data.get("total_count") or 0)}}
+
+    def request(self, clause: str, page: int = 1, per_page: int = PAGE_SIZE) -> dict:
+        query = clause.removesuffix(" sort:stars-desc")
+        params = urllib.parse.urlencode({"q": query, "sort": "stars", "order": "desc",
+                                          "per_page": per_page, "page": page})
+        url = f"{REST_SEARCH}?{params}"
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {self.token}",
+            "User-Agent": "GitScour-Backfill/2.0", "Accept": "application/vnd.github+json"})
+        for attempt in range(self.attempts):
+            self.limiter.wait()
+            try:
+                with urllib.request.urlopen(req, timeout=60) as response:
+                    return json.loads(response.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                body = exc.read().decode("utf-8", errors="replace")
+                retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                remaining = exc.headers.get("X-RateLimit-Remaining") if exc.headers else None
+                reset = exc.headers.get("X-RateLimit-Reset") if exc.headers else None
+                if (exc.code == 429 or (exc.code == 403 and
+                        (retry_after or remaining == "0" or
+                         any(word in body.lower() for word in ("rate limit", "secondary", "abuse"))))):
+                    try:
+                        delay = float(retry_after) if retry_after else max(60, float(reset) - time.time() + 2) if reset else 60
+                    except (TypeError, ValueError):
+                        delay = 60
+                    self.limiter.pause(delay)
+                    if attempt == 0:
+                        print(f"  ! REST rate limit for {query}: waiting {delay:.0f}s", file=sys.stderr, flush=True)
+                    continue
+                if exc.code >= 500:
+                    time.sleep(min(30, 2 ** attempt))
+                    continue
+                raise RuntimeError(f"REST HTTP {exc.code} for {query}: {body[:200]}") from exc
+            except (urllib.error.URLError, TimeoutError):
+                time.sleep(min(30, 2 ** attempt))
+        raise RuntimeError(f"REST search failed after {self.attempts} attempts: {query}, page {page}")
+
+
 def window_clause(star_lo: int, star_hi: int, fork_lo: int | None, fork_hi: int | None) -> str:
     stars = f"stars:{star_lo}" if star_lo == star_hi else f"stars:{star_lo}..{star_hi}"
     if fork_lo is None:
@@ -202,7 +261,7 @@ def clause_key(window: dict) -> str:
     return json.dumps({k: window.get(k) for k in CLAUSE_KEYS}, sort_keys=True)
 
 
-def probe_count(gh: GitHub, clause: str, retries: int = 8) -> int | None:
+def probe_count(gh: GitHub | GitHubREST, clause: str, retries: int = 8) -> int | None:
     """repositoryCount for a clause, or None if the probe failed.
 
     A failure must NOT read as 0: count 0 makes the planner skip that star
@@ -220,7 +279,32 @@ def probe_count(gh: GitHub, clause: str, retries: int = 8) -> int | None:
     return None
 
 
-def plan_windows(gh: GitHub, star_lo: int, star_hi: int, concurrency: int, log) -> list[dict]:
+def load_plan(path: str, star_lo: int, star_hi: int) -> list[dict] | None:
+    """Reuse a same-day window plan; counts are advisory, clauses are the checkpoint identity."""
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if (data.get("date") == time.strftime("%Y-%m-%d", time.gmtime())
+                and data.get("min_stars") == star_lo and data.get("max_stars") == star_hi
+                and isinstance(data.get("windows"), list) and data["windows"]):
+            return data["windows"]
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
+
+def save_plan(path: str, star_lo: int, star_hi: int, windows: list[dict]) -> None:
+    if not path:
+        return
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({"date": time.strftime("%Y-%m-%d", time.gmtime()), "min_stars": star_lo,
+                   "max_stars": star_hi, "windows": windows}, fh)
+
+
+def plan_windows(gh: GitHub | GitHubREST, star_lo: int, star_hi: int, concurrency: int, log) -> list[dict]:
     """Bisect the star range until every window fits inside the search cap."""
     frontier = [{"star_lo": star_lo, "star_hi": star_hi, "fork_lo": None, "fork_hi": None}]
     leaves: list[dict] = []
@@ -352,10 +436,12 @@ def harvest_window(gh: GitHub, window: dict) -> tuple[dict, list[dict], int]:
     while True:
         try:
             data = gh.run(SEARCH_QUERY, {"q": clause, "cursor": cursor})
-        except Backoff:
+        except Backoff as exc:
             retries += 1
             if retries > 12:
                 raise
+            if retries == 1:
+                print(f"  ! retrying {clause}: {exc}", file=sys.stderr, flush=True)
             time.sleep(min(90.0, 5.0 * retries) + random.uniform(0, 2))
             continue
         except RuntimeError:
@@ -398,14 +484,93 @@ def harvest_window(gh: GitHub, window: dict) -> tuple[dict, list[dict], int]:
     return window, records, retries
 
 
+def rest_record(item: dict) -> dict:
+    """Mirror the GraphQL record shape so checkpoints can be resumed across APIs."""
+    license_ = item.get("license") or {}
+    if not isinstance(license_, dict):
+        license_ = {}
+    return {
+        "id": item["id"], "name": item.get("name") or "", "owner": (item.get("owner") or {}).get("login", ""),
+        "description": item.get("description") or "", "stars": int(item.get("stargazers_count") or 0),
+        "forks": int(item.get("forks_count") or 0), "language": item.get("language") or "Other",
+        "license": license_.get("spdx_id") or license_.get("name") or "Unknown",
+        "topics": (item.get("topics") or [])[:8], "pushed_at": item.get("pushed_at"),
+        "created_at": item.get("created_at"), "is_archived": bool(item.get("archived")),
+    }
+
+
+def split_grown_window(window: dict, count: int) -> list[dict]:
+    """Subdivide at harvest time as GitHub's live count can exceed the plan."""
+    lo, hi = window["star_lo"], window["star_hi"]
+    if lo < hi:
+        mid = (lo + hi) // 2
+        return [{**window, "star_hi": mid}, {**window, "star_lo": mid + 1}]
+    fork_lo, fork_hi = window.get("fork_lo"), window.get("fork_hi")
+    if fork_lo is None:
+        upper = max(1000, (count // 900) * 2)
+        return [{**window, "fork_lo": 0, "fork_hi": upper},
+                {**window, "fork_lo": upper + 1, "fork_hi": None}]
+    if fork_hi is None:
+        upper = max(fork_lo + 1000, fork_lo + (count // 900) * 2)
+        return [{**window, "fork_hi": upper}, {**window, "fork_lo": upper + 1}]
+    if fork_lo < fork_hi:
+        mid = (fork_lo + fork_hi) // 2
+        return [{**window, "fork_hi": mid}, {**window, "fork_lo": mid + 1}]
+    raise RuntimeError(f"atomic REST window grew past {MAX_RESULTS_PER_QUERY}: {window}: {count}")
+
+
+def harvest_rest_window(gh: GitHubREST, window: dict, log=None) -> tuple[dict, list[dict], int]:
+    clause = window_clause(window["star_lo"], window["star_hi"], window.get("fork_lo"), window.get("fork_hi"))
+    records = []
+    seen = set()
+    expected = None
+    for page in range(1, MAX_RESULTS_PER_QUERY // PAGE_SIZE + 1):
+        data = gh.request(clause, page=page)
+        current = int(data.get("total_count") or 0)
+        if current > MAX_RESULTS_PER_QUERY:
+            children = split_grown_window(window, current)
+            if log:
+                log(f"  ~ splitting grown REST window {clause} ({current})")
+            combined = {}
+            for child in children:
+                _, child_records, _ = harvest_rest_window(gh, child, log)
+                combined.update((rec["id"], rec) for rec in child_records)
+            return window, list(combined.values()), 0
+        expected = current if expected is None else max(expected, current)
+        items = data.get("items") or []
+        if not items and len(records) < expected:
+            raise RuntimeError(f"partial REST window {clause}: got {len(records)} of {expected}")
+        for item in items:
+            if not item.get("id") or item["id"] in seen:
+                continue
+            seen.add(item["id"])
+            records.append(rest_record(item))
+        if len(records) >= expected or len(items) < PAGE_SIZE:
+            break
+    if expected is None:
+        raise RuntimeError(f"empty REST response for {clause}")
+    if len(records) != expected:
+        # GitHub's index can move by a handful while pages are fetched; never
+        # accept a full missing page, and keep a relative tolerance for 900+ rows.
+        if abs(len(records) - expected) > max(5, expected // 100):
+            raise RuntimeError(f"partial REST window {clause}: got {len(records)} of {expected}")
+        if log:
+            log(f"  ~ REST search count drift for {clause}: {len(records)} vs {expected}")
+    return window, records, 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Enumerate every GitHub repo above a star threshold")
     parser.add_argument("--min-stars", type=int, default=500)
     parser.add_argument("--max-stars", type=int, default=2_000_000, help="upper bound of the star sweep")
     parser.add_argument("--output", default="/home/user/harvest/raw_repos.jsonl")
     parser.add_argument("--manifest", default="/home/user/harvest/windows_done.jsonl")
-    parser.add_argument("--concurrency", type=int, default=12)
-    parser.add_argument("--rps", type=float, default=4.0, help="global request cap per second")
+    parser.add_argument("--plan-file", help="optional same-day window plan cache for resumable sweeps")
+    parser.add_argument("--backend", choices=("graphql", "rest"), default="graphql",
+                        help="GraphQL (default) or REST Search, which has a separate rate limit")
+    parser.add_argument("--concurrency", type=int, default=6)
+    parser.add_argument("--rps", type=float, default=None,
+                        help="global request cap per second (default: 1.5 GraphQL, 0.45 REST)")
     parser.add_argument("--dry-plan", action="store_true", help="only print the window plan")
     parser.add_argument("--allow-truncated", action="store_true",
                         help="exit 0 even if some windows were truncated by the 1,000-result cap "
@@ -417,24 +582,43 @@ def main() -> int:
         print("Error: GITHUB_TOKEN or GH_TOKEN is required.", file=sys.stderr)
         return 1
 
-    os.makedirs(os.path.dirname(args.output), exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(args.manifest)), exist_ok=True)
     t0 = time.time()
     start_wall = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
     log = lambda msg: print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
+    if args.rps is None:
+        args.rps = 0.45 if args.backend == "rest" else 1.5
     limiter = Limiter(args.rps)
-    gh = GitHub(token, limiter)
+    gh = GitHubREST(token, limiter) if args.backend == "rest" else GitHub(token, limiter)
     ckpt = Checkpoint(args.output, args.manifest)
+    stats_path = os.path.join(os.path.dirname(os.path.abspath(args.output)), "stats.json")
+    backend = args.backend
+    if ckpt.done and os.path.exists(stats_path):
+        try:
+            with open(stats_path, encoding="utf-8") as fh:
+                prior = json.load(fh)
+            if (prior.get("min_stars") == args.min_stars and prior.get("backend") and
+                    prior["backend"] != backend and prior["backend"].lower() in ("graphql", "rest", "graphql + rest search")):
+                backend = "GraphQL + REST Search"
+        except (OSError, ValueError):
+            pass
 
-    log(f"start={start_wall} threshold>={args.min_stars} concurrency={args.concurrency} rps={args.rps}")
-    log("planning star windows (each <= %d repos)..." % MAX_RESULTS_PER_QUERY)
-    try:
-        windows = plan_windows(gh, args.min_stars, args.max_stars, args.concurrency, log)
-    except RuntimeError as exc:
-        # A probe that keeps failing must abort the run (finding #2b) — never
-        # fall through with a plan that silently omits a star range.
-        log(f"ERROR: planning aborted: {exc}")
-        return 1
+    log(f"start={start_wall} backend={args.backend} threshold>={args.min_stars} concurrency={args.concurrency} rps={args.rps}")
+    windows = load_plan(args.plan_file, args.min_stars, args.max_stars)
+    if windows is not None:
+        log(f"reused same-day plan: {len(windows)} windows from {args.plan_file}")
+    else:
+        log("planning star windows (each <= %d repos)..." % MAX_RESULTS_PER_QUERY)
+        try:
+            windows = plan_windows(gh, args.min_stars, args.max_stars, args.concurrency, log)
+        except RuntimeError as exc:
+            # A probe that keeps failing must abort the run (finding #2b) — never
+            # fall through with a plan that silently omits a star range.
+            log(f"ERROR: planning aborted: {exc}")
+            return 1
+        save_plan(args.plan_file, args.min_stars, args.max_stars, windows)
     planned_total = sum(w.get("count", 0) for w in windows)
     log(f"plan complete: {len(windows)} windows, universe estimate {planned_total} repos ({time.time()-t0:.0f}s)")
 
@@ -454,7 +638,10 @@ def main() -> int:
     def work(window):
         nonlocal finished, failed
         try:
-            w, records, retries = harvest_window(gh, window)
+            if args.backend == "rest":
+                w, records, retries = harvest_rest_window(gh, window, log)
+            else:
+                w, records, retries = harvest_window(gh, window)
         except Exception as exc:
             # Never checkpointed: the window stays pending so a rerun retries it,
             # and the run exits non-zero so CI cannot ship a partial universe.
@@ -475,7 +662,6 @@ def main() -> int:
         for future in as_completed([pool.submit(work, w) for w in pending]):
             future.result()
 
-    stats_path = os.path.join(os.path.dirname(os.path.abspath(args.output)), "stats.json")
     with open(stats_path, "w", encoding="utf-8") as fh:
         json.dump({
             "started": start_wall,
@@ -487,6 +673,7 @@ def main() -> int:
             "windows_truncated": truncated,
             "unique_repositories": len(ckpt.seen),
             "universe_estimate": planned_total,
+            "backend": backend,
         }, fh, indent=2)
 
     log(f"DONE: {len(ckpt.done)} windows in {time.time()-t0:.0f}s -> {args.output}")

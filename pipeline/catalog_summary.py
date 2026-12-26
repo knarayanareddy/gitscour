@@ -3,6 +3,7 @@
 import argparse
 import json
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 
 
@@ -44,14 +45,30 @@ def render(packed, facets, changelog, harvest=None):
                          for row in changelog['added'][:5])
     else:
         lines += ['', 'This is the baseline; there is no earlier snapshot to compare.']
+    if isinstance(packed.get('created'), list) and len(packed['created']) == total:
+        dated = [(row, stamp) for row, stamp in zip(rows, packed['created'])
+                 if type(stamp) is int and stamp > 0]
+        dated.sort(key=lambda item: (-item[1], -item[0][3], f"{item[0][2]}/{item[0][1]}"))
+        if dated:
+            lines += ['', '### Latest repositories by creation date', '',
+                      'GitHub creation date (UTC), not the date added to the catalog. Only repositories meeting the star threshold are included.', '',
+                      '| Repository | Created | Stars |', '| --- | --- | ---: |']
+            for row, stamp in dated[:5]:
+                name = f'{row[2]}/{row[1]}'
+                created = datetime.fromtimestamp(stamp, timezone.utc).date().isoformat()
+                lines.append(f'| [{name}](https://github.com/{name}) | {created} | {row[3]:,} |')
     if harvest:
         lines += ['', '### GitHub Search coverage', '',
                   f"- Completed **{harvest['windows_done']:,}/{harvest['windows_planned']:,}** windows "
                   f"({harvest['windows_failed']:,} failed; {harvest['windows_truncated']:,} truncated).",
                   f"- **{harvest['unique_repositories']:,}** distinct names returned before reconciliation; "
-                  f"planning probes estimated **{harvest['universe_estimate']:,}**.",
-                  '- GitHub Search changes during a sweep. Previously cataloged names missing from '
-                  'search are checked separately against the repository API.']
+                  f"planning probes estimated **{harvest['universe_estimate']:,}**."]
+        if harvest.get('backend'):
+            backend = {'graphql': 'GraphQL', 'rest': 'REST Search',
+                       'GraphQL + REST Search': 'GraphQL + REST Search'}.get(harvest['backend'], harvest['backend'])
+            lines.append(f'- Search backend: **{backend}**.')
+        lines.append('- GitHub Search changes during a sweep. Previously cataloged names missing from '
+                     'search are checked separately against the repository API.')
     lines += ['', '### Domains', '', '| Domain | Repositories |', '| --- | ---: |']
     lines.extend(f"| {x['name']} | {x['count']:,} |" for x in facets['domains'])
     return '\n'.join(lines) + '\n'

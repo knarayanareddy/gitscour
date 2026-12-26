@@ -10,20 +10,29 @@ Run either way:
 
 from __future__ import annotations
 
+import io
+import json
 import os
 import re
 import sys
+import tempfile
 import threading
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "pipeline"))
 
 import harvest_enumerate as he  # noqa: E402
 from harvest_enumerate import (  # noqa: E402
     Backoff,
+    harvest_rest_window,
     harvest_window,
+    load_plan,
     plan_windows,
     probe_count,
+    rest_record,
+    save_plan,
+    split_grown_window,
     window_clause,
 )
 
@@ -49,6 +58,33 @@ def _star_span(clause: str) -> tuple[int, int]:
     lo = int(m.group(1))
     hi = int(m.group(2)) if m.group(2) else lo
     return lo, hi
+
+
+class PlanCacheTest(unittest.TestCase):
+    def test_rate_limit_backoff_reduces_sustained_rate_with_a_floor(self):
+        limiter = he.Limiter(2)
+        limiter.pause(0)
+        self.assertEqual(limiter.interval, 0.625)
+        for _ in range(10):
+            limiter.pause(0)
+        self.assertEqual(limiter.interval, 2.0)
+        unlimited = he.Limiter(0)
+        unlimited.pause(0)
+        self.assertEqual(unlimited.interval, 0)
+
+    def test_same_day_plan_reused_and_stale_or_different_threshold_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'plan.json')
+            windows = [{'star_lo': 500, 'star_hi': 600, 'count': 20}]
+            save_plan(path, 500, 1000, windows)
+            self.assertEqual(load_plan(path, 500, 1000), windows)
+            self.assertIsNone(load_plan(path, 600, 1000))
+            with open(path) as fh:
+                data = json.load(fh)
+            data['date'] = '2000-01-01'
+            with open(path, 'w') as fh:
+                json.dump(data, fh)
+            self.assertIsNone(load_plan(path, 500, 1000))
 
 
 class PlanGH:
@@ -241,6 +277,103 @@ class HarvestWindowTests(unittest.TestCase):
         _window, records, retries = harvest_window(gh, dict(WINDOW))
         self.assertEqual(retries, 1)
         self.assertEqual(records[0]["name"], "after-backoff")
+
+
+class RestSearchTests(unittest.TestCase):
+    @staticmethod
+    def item(repo_id):
+        return {"id": repo_id, "name": f"repo{repo_id}", "owner": {"login": "octo"},
+                "description": "a repository", "stargazers_count": 900, "forks_count": 10,
+                "language": "Go", "license": {"spdx_id": "MIT"}, "topics": [str(i) for i in range(10)],
+                "pushed_at": "2026-01-01T00:00:00Z", "created_at": "2025-01-01T00:00:00Z", "archived": False}
+
+    def test_rest_record_has_graphql_shape(self):
+        record = rest_record(self.item(1))
+        self.assertEqual(set(record), {"id", "name", "owner", "description", "stars", "forks", "language", "license",
+                                       "topics", "pushed_at", "created_at", "is_archived"})
+        self.assertEqual(record["license"], "MIT")
+        self.assertEqual(record["language"], "Go")
+        self.assertEqual(len(record["topics"]), 8)
+        self.assertEqual(record["created_at"], "2025-01-01T00:00:00Z")
+        self.assertFalse(record["is_archived"])
+
+    def test_rest_pagination_and_duplicate_ids(self):
+        gh = mock.Mock()
+        gh.request.side_effect = [
+            {"total_count": 101, "items": [self.item(i) for i in range(1, 101)]},
+            {"total_count": 101, "items": [self.item(100), self.item(101)]},
+        ]
+        window, records, retries = harvest_rest_window(gh, dict(WINDOW))
+        self.assertEqual(window, WINDOW)
+        self.assertEqual(retries, 0)
+        self.assertEqual([r["id"] for r in records], list(range(1, 102)))
+        self.assertEqual([call.kwargs["page"] for call in gh.request.call_args_list], [1, 2])
+
+    def test_grown_window_splits_recursively_without_losing_children(self):
+        gh = mock.Mock()
+        def response(clause, page):
+            if "stars:500..501" in clause:
+                return {"total_count": 1001, "items": [self.item(99)]}
+            return {"total_count": 1, "items": [self.item(500 if "stars:500 " in clause else 501)]}
+        gh.request.side_effect = response
+        logs = []
+        window, records, _ = harvest_rest_window(gh, {**WINDOW, "star_hi": 501}, logs.append)
+        self.assertEqual(window["star_hi"], 501)
+        self.assertEqual({r["id"] for r in records}, {500, 501})
+        self.assertTrue(any("splitting grown REST window" in line for line in logs))
+
+    def test_atomic_star_splits_fork_axis_and_open_ended_can_split_again(self):
+        children = split_grown_window(dict(WINDOW), 1200)
+        self.assertEqual(children, [{**WINDOW, "fork_lo": 0, "fork_hi": 1000},
+                                    {**WINDOW, "fork_lo": 1001, "fork_hi": None}])
+        grandchildren = split_grown_window(children[1], 1200)
+        self.assertEqual(grandchildren[0]["fork_hi"], 2001)
+        self.assertEqual(grandchildren[1]["fork_lo"], 2002)
+        self.assertIsNone(grandchildren[1]["fork_hi"])
+        with self.assertRaisesRegex(RuntimeError, "atomic REST window"):
+            split_grown_window({**WINDOW, "fork_lo": 0, "fork_hi": 0}, 1200)
+
+    def test_minor_index_drift_tolerated_but_missing_page_fails(self):
+        gh = mock.Mock()
+        gh.request.return_value = {"total_count": 905, "items": [self.item(i) for i in range(1, 101)]}
+        with self.assertRaisesRegex(RuntimeError, "partial REST window"):
+            harvest_rest_window(gh, dict(WINDOW))
+        # A short gap must not hide a genuinely empty next page.
+        gh.request.side_effect = [{"total_count": 101, "items": [self.item(i) for i in range(1, 101)]},
+                                  {"total_count": 101, "items": []}]
+        with self.assertRaisesRegex(RuntimeError, "partial REST window"):
+            harvest_rest_window(gh, dict(WINDOW))
+        gh.request.side_effect = None
+        gh.request.return_value = {"total_count": 100, "items": [self.item(i) for i in range(1, 100)]}
+        logs = []
+        self.assertEqual(len(harvest_rest_window(gh, dict(WINDOW), logs.append)[1]), 99)
+        self.assertTrue(any("search count drift" in line for line in logs))
+
+    def test_rest_planning_uses_count_and_retains_api_qualifiers(self):
+        gh = mock.Mock()
+        gh.request.return_value = {"total_count": 42, "items": []}
+        rest = he.GitHubREST("token", he.Limiter(0))
+        with mock.patch.object(rest, "request", gh.request):
+            self.assertEqual(probe_count(rest, window_clause(500, 501, None, None)), 42)
+        gh.request.assert_called_once_with("is:public stars:500..501 sort:stars-desc", page=1, per_page=1)
+
+    def test_rest_request_retries_rate_limits_without_hiding_forbidden(self):
+        import urllib.error
+        gh = he.GitHubREST("token", he.Limiter(0), attempts=2)
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = b'{"total_count": 1, "items": []}'
+        limited = urllib.error.HTTPError(he.REST_SEARCH, 403, "Forbidden", {"Retry-After": "1"},
+                                         io.BytesIO(b"secondary rate limit"))
+        with mock.patch.object(he.urllib.request, "urlopen", side_effect=[limited, response]) as opened, \
+                mock.patch.object(gh.limiter, "pause") as paused:
+            self.assertEqual(gh.request("is:public stars:500 sort:stars-desc"), {"total_count": 1, "items": []})
+        self.assertEqual(opened.call_count, 2)
+        paused.assert_called_once_with(1.0)
+        forbidden = urllib.error.HTTPError(he.REST_SEARCH, 403, "Forbidden", {},
+                                           io.BytesIO(b"permission denied"))
+        with mock.patch.object(he.urllib.request, "urlopen", side_effect=forbidden):
+            with self.assertRaisesRegex(RuntimeError, "REST HTTP 403"):
+                gh.request("is:public stars:500 sort:stars-desc")
 
 
 if __name__ == "__main__":

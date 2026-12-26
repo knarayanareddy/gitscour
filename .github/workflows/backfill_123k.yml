@@ -11,6 +11,12 @@ on:
         description: 'Optional same-branch run ID whose completed harvest was captured today'
         required: false
         type: string
+      backend:
+        description: 'GitHub Search API; REST has a separate quota if GraphQL is rate-limited'
+        required: false
+        type: choice
+        default: rest
+        options: [rest, graphql]
   schedule:
     # Runs monthly on the 1st at 00:00 UTC for deep backfill
     - cron: '0 0 1 * *'
@@ -31,6 +37,7 @@ jobs:
     env:
       MIN_STARS: ${{ github.event.inputs.min_stars || '500' }}
       CHECKPOINT_RUN_ID: ${{ inputs.checkpoint_run_id }}
+      SEARCH_BACKEND: ${{ inputs.backend || 'rest' }}
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -107,7 +114,8 @@ jobs:
             --min-stars "$MIN_STARS" \
             --output harvest/raw_repos.jsonl \
             --manifest harvest/windows_done.jsonl \
-            --concurrency 12 --rps 8
+            --plan-file harvest/plan.json \
+            --backend "$SEARCH_BACKEND" --concurrency 6
 
       # W2 §1.6 / review finding #4: rows the sweep could not match (renamed,
       # deleted, star-purged, live-but-unindexed) get resolved against the live

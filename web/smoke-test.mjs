@@ -259,15 +259,32 @@ check(unpacked.every((r) => {
     && fallback.stars === r.stars && fallback.forks === r.forks && fallback.shard === r.shard;
 }), 'fallback index does not match packed repository names, stars, forks, or shard paths');
 check(index.every((r) => r.url && r.shard && (r.hook || r.description)), 'fallback record lacks url/shard/hook');
+check(index.every((r, i) => {
+  const act = packed.activity?.[i];
+  return r.createdAt === (packed.created?.[i] ?? null)
+    && r.signal === (packed.signal?.[i] ?? 0)
+    && r.licenseTier === (packed.license_tiers?.[i] ?? null)
+    && JSON.stringify(r.topics || []) === JSON.stringify(rows[i][13] || [])
+    && JSON.stringify(r.activity || null) === JSON.stringify(act?.[0] ? { status: act[0], pushedAt: act[1] } : null);
+}), 'fallback index lost creation dates, activity, signal, license tiers or topics');
 console.log(`\nfallback index: ${index.length.toLocaleString()} records (matches packed: ${index.length === unpacked.length})`);
 
 // 9. W4 §3.1 — SQL Studio: shipped helpers + sql.js executing the README demo
 const { isReadOnlySql, resultsToCsv, SQL_COLUMNS, repoToSqlValues } =
   await import('./src/sql-utils.mjs');
 check(isReadOnlySql("SELECT name FROM repos LIMIT 5;"), 'SELECT rejected by read-only guard');
-check(isReadOnlySql("WITH x AS (SELECT 1) SELECT * FROM x;"), 'WITH rejected by read-only guard');
+check(isReadOnlySql("WITH x AS (SELECT 1) SELECT * FROM x;"), 'WITH SELECT rejected by read-only guard');
+check(isReadOnlySql("WITH RECURSIVE x(n) AS (SELECT 1) SELECT n FROM x;"), 'recursive WITH SELECT rejected');
+check(isReadOnlySql("SELECT 'DELETE; UPDATE' AS [semi;colon];"), 'quoted mutation words or semicolons rejected');
 check(!isReadOnlySql("INSERT INTO repos VALUES (1);"), 'INSERT accepted by read-only guard');
 check(!isReadOnlySql("DROP TABLE repos;"), 'DROP accepted by read-only guard');
+check(SQL_COLUMNS.includes('created_at') && SQL_COLUMNS.includes('pushed_at'), 'SQL freshness columns missing');
+const sqlDates = repoToSqlValues({ createdAt: 1797768000, activity: { status: 'active', pushedAt: 1797768000 } });
+check(sqlDates[SQL_COLUMNS.indexOf('created_at')] === '2026-12-20T12:00:00.000Z' &&
+  sqlDates[SQL_COLUMNS.indexOf('pushed_at')] === '2026-12-20T12:00:00.000Z', 'SQL freshness dates did not serialize as ISO');
+for (const mutation of ['DELETE FROM repos', 'UPDATE repos SET stars = 0', 'INSERT INTO repos SELECT * FROM repos', 'REPLACE INTO repos SELECT * FROM repos']) {
+  check(!isReadOnlySql(`WITH x AS (SELECT 1) ${mutation};`), `WITH ${mutation} accepted by read-only guard`);
+}
 
 {
   const { default: initSqlJs } = await import('sql.js');
@@ -326,7 +343,7 @@ check(!isReadOnlySql("DROP TABLE repos;"), 'DROP accepted by read-only guard');
 }
 
 // 10. W4 §3.7 — filter-core (worker + sync fallback share this module)
-const { filterOrdinals, majorLanguages, unpackLight, LONG_TAIL_LANGUAGE } =
+const { filterOrdinals, majorLanguages, normalizeFallbackRows, repoCreatedAt, unpackLight, LONG_TAIL_LANGUAGE, LONG_TAIL_MIN_COUNT } =
   await import('./src/filter-core.mjs');
 
 const light = unpackLight(packed);
@@ -357,7 +374,10 @@ check(typeof light[0].searchCorpus === 'string' && light[0].searchCorpus.length 
   const tailOnly = filterOrdinals(light, searchIndex, { ...base, language: LONG_TAIL_LANGUAGE }, stats.majorsSet);
   check(tailOnly.length === tailCount, `tail filter ${tailOnly.length} != ${tailCount}`);
   check(tailOnly.every((o) => !stats.majorsSet.has(light[o].language)), 'tail filter included a major language');
-  check(stats.majors.length === 61, `expected 61 major languages, got ${stats.majors.length}`);
+  const languageCounts = new Map();
+  for (const repo of light) languageCounts.set(repo.language, (languageCounts.get(repo.language) || 0) + 1);
+  const expectedMajors = [...languageCounts].filter(([, n]) => n >= LONG_TAIL_MIN_COUNT).map(([name]) => name).sort();
+  check(stats.majors.join(',') === expectedMajors.join(','), 'major language grouping diverged from the current catalog');
 
   // dormant filter drops idle+archived
   const active = filterOrdinals(light, searchIndex, { ...base, hideDormant: true }, stats.majorsSet);
@@ -376,6 +396,22 @@ check(typeof light[0].searchCorpus === 'string' && light[0].searchCorpus.length 
   }
   check(recentOk, 'recent sort is not pushedAt-desc');
 
+  check(Array.isArray(packed.created) && packed.created.length === rows.length,
+    'creation dates are missing or unaligned');
+  check(packed.created.every((v) => v === null || (Number.isInteger(v) && v > 0)),
+    'creation dates are not Unix seconds or null');
+  const newest = filterOrdinals(light, searchIndex, { ...base, sortBy: 'newest' }, stats.majorsSet);
+  check(newest.length === rows.length && newest.every((o, i) => i === 0 ||
+    (repoCreatedAt(light[newest[i - 1]]) || 0) >= (repoCreatedAt(light[o]) || 0)),
+  'newest sort is not creation-date descending');
+  const fallback = normalizeFallbackRows(index);
+  const fallbackNewest = filterOrdinals(fallback, searchIndex, { ...base, sortBy: 'newest' }, stats.majorsSet);
+  check(fallbackNewest.every((o, i) => o === newest[i]), 'fallback and packed creation sort differ');
+  const fallbackTopic = filterOrdinals(fallback, null, { ...base, topic: 'llm' }, stats.majorsSet);
+  check(fallbackTopic.every((o) => fallback[o].topics.includes('llm')), 'fallback topic filter lost GitHub topics');
+  check(filterOrdinals(fallback, null, { ...base, q: 'duckdb' }, stats.majorsSet).some((o) => fallback[o].name === 'duckdb'),
+    'fallback substring search lost its corpus');
+
   // Ranked query parity: compare the entire ordinal sequence against the
   // ranker on this snapshot, not the old snapshot's hit count.
   const t1 = performance.now();
@@ -384,6 +420,11 @@ check(typeof light[0].searchCorpus === 'string' && light[0].searchCorpus.length 
   const direct = rankOnce('sql vector').map(([o]) => o);
   check(ranked.length === direct.length && ranked.every((ordinal, i) => ordinal === direct[i]),
     `filter-core rank results diverge from rankQuery (${ranked.length} vs ${direct.length} hits)`);
+  const rankedSet = new Set(ranked);
+  const rankedNewest = filterOrdinals(light, searchIndex, { ...base, q: 'sql vector', sortBy: 'newest' }, stats.majorsSet);
+  check(rankedNewest.length === ranked.length && rankedNewest.every((o, i) => rankedSet.has(o) &&
+    (i === 0 || (repoCreatedAt(light[rankedNewest[i - 1]]) || 0) >= (repoCreatedAt(light[o]) || 0))),
+  'explicit newest sort did not reorder ranked matches by creation date');
   const again = filterOrdinals(light, searchIndex, { ...base, q: 'sql vector' }, stats.majorsSet);
   check(again.join(',') === ranked.join(','), 'filter-core is not deterministic');
   // W4 §3.4: pack-time signal — present, in range, sorts, and filters
@@ -400,8 +441,7 @@ check(typeof light[0].searchCorpus === 'string' && light[0].searchCorpus.length 
     'minSignal filter failed');
   const sigMean = packed.signal.reduce((a, b) => a + b, 0) / packed.signal.length;
 
-  // W4 §3.5: topic facet through the same core. Real rows carry no topics
-  // until the backfill, so pin the rule on a synthetic projection too.
+  // W4 §3.5: pin topic filtering on synthetic rows as well as the live catalog.
   const synRows = [
     { id: 1, stars: 10, language: 'Python', domain: 'D', subsystem: 'S', artifact: 'A',
       licenseTier: 'permissive', signal: 50, primitives: [], topics: ['llm', 'rag'],
@@ -418,6 +458,11 @@ check(typeof light[0].searchCorpus === 'string' && light[0].searchCorpus.length 
     'topic filter matched a topic no row has');
   check(filterOrdinals(synRows, null, { ...synBase, topic: 'all' }, undefined).length === 2,
     'topic=all did not return every row');
+  const dated = [{ ...synRows[0], createdAt: 100 }, { ...synRows[1], created_at: '1970-01-01T00:03:20Z' },
+    { ...synRows[0], stars: 50, createdAt: null }];
+  check(filterOrdinals(dated, null, { ...synBase, sortBy: 'newest' }, undefined).join(',') === '1,0,2',
+    'creation sort did not order known dates ahead of unknown dates');
+  check(repoCreatedAt({ created_at: 'not-a-date' }) === null, 'invalid creation date should be unknown');
   const realTopic = filterOrdinals(light, searchIndex, { ...base, topic: 'llm' }, stats.majorsSet);
   check(realTopic.every((o) => (light[o].topics || []).includes('llm')),
     'topic filter leaked a row without the topic');

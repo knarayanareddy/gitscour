@@ -5,6 +5,15 @@ import {
   Cpu, Database, ArrowRight, X, ExternalLink
 } from 'lucide-react';
 
+// Role palette — mirrors the desaturated Obsidian domain hues.
+const ROLE_COLORS = [
+  { hex: "#7ea3c4", glow: "rgba(126, 163, 196, 0.24)" }, // Layer 1 (Storage)
+  { hex: "#d3a273", glow: "rgba(211, 162, 115, 0.24)" }, // Layer 2 (Inference)
+  { hex: "#85bb94", glow: "rgba(133, 187, 148, 0.24)" }, // Layer 3 (Backend)
+  { hex: "#c9b877", glow: "rgba(201, 184, 119, 0.24)" }, // Layer 4 (Frontend)
+  { hex: "#cd8371", glow: "rgba(205, 131, 113, 0.24)" }, // Layer 5 (Security/DevTools)
+];
+
 export default function Stack3DVisualizer({ stackItems, analysis, onSelectRepo }) {
   const canvasRef = useRef(null);
   const containerRef = useRef(null);
@@ -26,16 +35,6 @@ export default function Stack3DVisualizer({ stackItems, analysis, onSelectRepo }
   useEffect(() => { rotRef.current = rotation; }, [rotation]);
   useEffect(() => { autoRotateRef.current = autoRotate; }, [autoRotate]);
   useEffect(() => { zoomRef.current = zoom; }, [zoom]);
-
-  // Role palette — mirrors the desaturated Obsidian domain hues so the stack
-  // constellation reads as part of the same system as the 3D galaxy.
-  const ROLE_COLORS = [
-    { hex: "#7ea3c4", glow: "rgba(126, 163, 196, 0.24)" }, // Layer 1 (Storage)
-    { hex: "#d3a273", glow: "rgba(211, 162, 115, 0.24)" }, // Layer 2 (Inference)
-    { hex: "#85bb94", glow: "rgba(133, 187, 148, 0.24)" }, // Layer 3 (Backend)
-    { hex: "#c9b877", glow: "rgba(201, 184, 119, 0.24)" }, // Layer 4 (Frontend)
-    { hex: "#cd8371", glow: "rgba(205, 131, 113, 0.24)" }, // Layer 5 (Security/DevTools)
-  ];
 
   // 1. Calculate 3D Cylindrical Ring & Pillar Layout for the Stack
   const { nodes, bridges } = useMemo(() => {

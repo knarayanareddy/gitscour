@@ -166,12 +166,14 @@ def load_packed(path: str) -> dict:
     artifacts = {int(k): v for k, v in packed["artifacts"].items()}
 
     records = {}
-    for row in packed["rows"]:
+    created = packed.get("created")
+    for ordinal, row in enumerate(packed["rows"]):
         head = row[:12]
         repo_id, name, owner, stars, forks, lang_id, dom_id, sub_id, art_id, license_, primitives, hook = head
         margin = row[12] if len(row) > 12 else 0
         topics_row = row[13] if len(row) > 13 and isinstance(row[13], list) else []
         compat_row = row[14] if len(row) > 14 and isinstance(row[14], list) else []
+        created_epoch = created[ordinal] if isinstance(created, list) and ordinal < len(created) else None
         key = f"{owner}/{name}".lower()
         records[key] = {
             "id": repo_id,
@@ -196,6 +198,8 @@ def load_packed(path: str) -> dict:
             "maturity": {},
             "quickstart_code": "",
             "pushed_at": None,
+            "created_at": (datetime.fromtimestamp(created_epoch, timezone.utc).isoformat().replace("+00:00", "Z")
+                           if type(created_epoch) is int and created_epoch > 0 else None),
             "usecases": [],
             "_source": "catalog",
         }
@@ -337,7 +341,7 @@ def attach_deep(catalog: dict, deep: dict) -> int:
             rec["description"] = shard_rec["description"]
             rec["hook"] = (rec.get("hook") or rec["description"])[:90]
         for field in ("pushed_at", "created_at", "is_archived"):
-            if field in shard_rec:
+            if field in shard_rec and (field != "created_at" or shard_rec[field] or not rec.get(field)):
                 rec[field] = shard_rec[field]
     return attached
 
@@ -485,13 +489,18 @@ def write_artifacts(records: list, base_dir: str, write_shards: bool = True) -> 
                 os.remove(os.path.join(details_dir, filename))
 
     # ---------------- Tier 1: readable fallback index ----------------
-    # Readable fallback for the loader path that only runs if the packed index
-    # fails to fetch, plus the input `legacy/pack_index.py` expects. Dropped from 18 to
-    # 16 keys: `full_name` is derivable from owner+name and `pushed_at` lives in
-    # Tier 2, which together save ~18 MB per copy at this catalog size.
+    # The fallback must preserve filters, sorting and search even when the packed
+    # index cannot load. Only fields used there are mirrored; `full_name` remains
+    # derivable and the ISO push date stays in Tier 2 (its epoch is in activity).
+    now = int(time.time())
+    activity = build_activity(records, now)
+    signals = build_signals(records, activity, now)
+    created = [_parse_ts(r.get("created_at")) for r in records]
+    license_tiers = [license_tier(r.get("license")) for r in records]
     tier1 = []
-    for r in records:
+    for ordinal, r in enumerate(records):
         hook = (r.get("hook") or r.get("description") or "")[:90]
+        status, pushed = activity[ordinal]
         tier1.append({
             "id": r["id"],
             "name": r["name"],
@@ -503,8 +512,14 @@ def write_artifacts(records: list, base_dir: str, write_shards: bool = True) -> 
             "artifact": r.get("artifact") or "Application / Service",
             "domain": r.get("domain") or "Other / General",
             "subsystem": r.get("subsystem") or "General Components",
+            "domainMargin": int(r.get("domain_margin") or 0),
             "primitives": (r.get("primitives") or [])[:6],
             "compatibility": (r.get("compatibility") or [])[:MAX_COMPAT],
+            "topics": (r.get("topics") or [])[:MAX_TOPICS],
+            "activity": {"status": status, "pushedAt": pushed} if status else None,
+            "createdAt": created[ordinal],
+            "licenseTier": license_tiers[ordinal],
+            "signal": signals[ordinal],
             "hook": hook,
             "description": (r.get("description") or hook)[:90],
             "url": r.get("url") or f"https://github.com/{r['owner']}/{r['name']}",
@@ -556,12 +571,14 @@ def write_artifacts(records: list, base_dir: str, write_shards: bool = True) -> 
         "shard_parts": shard_parts,
         # W3 §2.6: activity aligned with rows (sort/filter/badges stay off the
         # row schema, so 12..15-field arity and index ordinals are unchanged)
-        "activity": build_activity(records, int(time.time())),
+        "activity": activity,
         # W3 §2.7: interned license tier per row for the license filter/chips
-        "license_tiers": [license_tier(r.get("license")) for r in records],
+        "license_tiers": license_tiers,
+        # Creation epoch, aligned to rows; null means GitHub supplied no date.
+        "created": created,
     }
     # W4 §3.4: composite signal (formula documented in README, pinned in tests)
-    payload["signal"] = build_signals(records, payload["activity"], int(time.time()))
+    payload["signal"] = signals
     # W4 §3.2/§3.3: stars snapshot + changelog diff (seeded on the first run)
     write_history(base_dir, records)
     packed_out = os.path.join(base_dir, "catalog-packed.json")
