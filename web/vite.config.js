@@ -7,8 +7,8 @@ export default defineConfig({
   // Base path set to relative so it works out-of-the-box on github.io/<repo>/ subpaths
   base: './',
   server: {
-    host: '0.0.0.0',
+    host: process.env.VITE_DEV_HOST || '127.0.0.1',
     port: 5173,
-    allowedHosts: true // Allow all preview hosts (*.e2b.app)
+    allowedHosts: (process.env.VITE_ALLOWED_HOSTS || 'localhost,127.0.0.1').split(',')
   }
 })
